@@ -17,25 +17,15 @@
 
 #define RB_TMR_FREQ_13_56             0x20
 
-#define NFCA_DATA_BUF_SIZE                       512
-#define NFCA_PICC_SIGNAL_BUF_SIZE                64
-#define NFCA_PICC_TX_BUF_SIZE                    512
-#define NFCA_PICC_RESP_SIZE                      128
-#define NFCA_PCD_MAX_SEND_NUM                    (NFCA_DATA_BUF_SIZE)
-#define NFCA_PCD_MAX_RECV_NUM                    (NFCA_DATA_BUF_SIZE * 16 / 9)
-#define NFCA_MAX_PARITY_NUM                      (NFCA_PCD_MAX_RECV_NUM)
+#define NFCA_DATA_BUF_SIZE                       256 // we use FSDI 8, so max frame size is 256
+#define NFCA_PCD_MAX_SEND_NUM                    NFCA_DATA_BUF_SIZE
+#define NFCA_PCD_MAX_RECV_NUM                    NFCA_DATA_BUF_SIZE
+#define NFCA_MAX_PARITY_NUM                      NFCA_PCD_MAX_RECV_NUM
+#define NFCA_PCD_CHAINING_BUFFERS                4
 #define NFCA_PCD_LPCD_THRESHOLD_PERMIL           5
 #define NFCA_PCD_LPCD_THRESHOLD_MAX_LIMIT_PERMIL 20
 #define NFCA_PCD_WAIT_MAX_MS                     1000
 #define NFCA_PCD_TICKS_PER_MILLISECOND           1725
-
-#define PICC_REQA              0x26
-#define PICC_WUPA              0x52
-#define PICC_ANTICOLL1         0x93
-#define PICC_ANTICOLL2         0x95
-#define PICC_ANTICOLL3         0x97
-#define PICC_RATS              0xE0
-#define PICC_HALT              0x50
 
 #define CMD_REQA               0x26
 #define CMD_WUPA               0x52
@@ -45,6 +35,8 @@
 #define CMD_RATS               0xE0
 #define CMD_HALT               0x50
 #define CMD_IBLOCK             0x02
+#define CMD_WTX                0xF2
+#define CMD_RBLOCK             0xA0
 
 #define PCD_ANTICOLL_OVER_TIME 10
 #define PCD_SELECT_OVER_TIME   10
@@ -57,6 +49,7 @@ __attribute__((aligned(4))) static uint16_t gs_nfca_data_buf[NFCA_DATA_BUF_SIZE]
 __attribute__((aligned(4))) static uint8_t g_nfca_parity_buf[NFCA_MAX_PARITY_NUM];
 __attribute__((aligned(4))) static uint8_t g_nfca_pcd_send_buf[((NFCA_PCD_MAX_SEND_NUM + 3) & 0xfffc)];
 __attribute__((aligned(4))) static uint8_t g_nfca_pcd_recv_buf[((NFCA_PCD_MAX_RECV_NUM + 3) & 0xfffc)];
+__attribute__((aligned(4))) static uint8_t g_nfca_pcd_recv_buf_chain[sizeof(g_nfca_pcd_recv_buf) *NFCA_PCD_CHAINING_BUFFERS];
 __attribute__((aligned(4))) static uint16_t gs_lpcd_adc_filter_buf[8];
 __attribute__((aligned(4))) static uint8_t gs_picc_uid[10];
 
@@ -670,7 +663,7 @@ uint8_t nfca_pcd_lpcd_check(void) {
 
 // ISO 14443-3A functions
 __HIGH_CODE
-uint16_t ISO14443_CRCA(uint8_t *buf, uint8_t len) {
+uint16_t ISO14443_CRCA(uint8_t *buf, int len) {
 	uint8_t *data = buf;
 	uint16_t crc = 0x6363;
 	uint8_t ch;
@@ -727,6 +720,13 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 	uint16_t res = PCD_COMMUNICATE_ERROR;
 	int comm_len = 0;
 
+	if(cmd != CMD_RBLOCK) {
+		// clear chaining buffers
+		for(int i = 0; i < NFCA_PCD_CHAINING_BUFFERS; i++) {
+			g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)] = 0;
+		}
+	}
+
 	switch(cmd) {
 	case CMD_REQA:
 	case CMD_WUPA:
@@ -773,7 +773,7 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 		break;
 	case CMD_RATS:
 		g_nfca_pcd_send_buf[0] = CMD_RATS;
-		g_nfca_pcd_send_buf[1] = 0x80;
+		g_nfca_pcd_send_buf[1] = 0x80; // FSDI, max frame size 256
 		len = 2;
 		comm_len = (len +2) * 8;
 		apdu_iblock_number = 0x02; // we'll start with apdu's in i-blocks after this
@@ -794,6 +794,24 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 		ISO14443AAppendCRCA(g_nfca_pcd_send_buf, len);
 		ISO14443ACalOddParityBit(g_nfca_pcd_send_buf, g_nfca_parity_buf, len +2);
 		nfca_pcd_wait_ms(PCD_APDU_OVER_TIME);
+		break;
+	case CMD_WTX:
+		g_nfca_pcd_send_buf[0] = data[0];
+		g_nfca_pcd_send_buf[1] = data[1];
+		len = 2;
+		comm_len = (len +2) * 8;
+
+		ISO14443AAppendCRCA(g_nfca_pcd_send_buf, len);
+		ISO14443ACalOddParityBit(g_nfca_pcd_send_buf, g_nfca_parity_buf, len +2);
+		break;
+	case CMD_RBLOCK:
+		g_nfca_pcd_send_buf[0] = cmd + apdu_iblock_number;
+		apdu_iblock_number ^= 1;
+		len = 1;
+		comm_len = (len +2) * 8;
+
+		ISO14443AAppendCRCA(g_nfca_pcd_send_buf, len);
+		ISO14443ACalOddParityBit(g_nfca_pcd_send_buf, g_nfca_parity_buf, len +2);
 		break;
 	}
 
@@ -828,6 +846,25 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 				// recv_bits not multiple of 9
 				res = PCD_FRAME_ERROR;
 			}
+		}
+	}
+
+	// handle sblocks and rblocks
+	if(res == PCD_NO_ERROR) {
+		if(g_nfca_pcd_recv_buf[0] == CMD_WTX) {
+			res = PcdReq(CMD_WTX, g_nfca_pcd_recv_buf, 2);
+		}
+		else if ((g_nfca_pcd_recv_buf[0] & 0x10) && ((cmd == CMD_IBLOCK) || (cmd == CMD_RBLOCK))) {
+			// Chaining bit is set, copy receive buffer to available chain buffer
+			for(int i = 0; i < NFCA_PCD_CHAINING_BUFFERS; i++) {
+				if(g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)] == 0) {
+					for(int j = 0; j < sizeof(g_nfca_pcd_recv_buf); j++) {
+						g_nfca_pcd_recv_buf_chain[(i * sizeof(g_nfca_pcd_recv_buf)) +j] = g_nfca_pcd_recv_buf[j];
+					}
+					break;
+				}
+			}
+			res = PcdReq(CMD_RBLOCK, 0, 0); // we are ready, request the next part of the chained frame
 		}
 	}
 
@@ -892,7 +929,7 @@ void nfca_pcd_usb() {
 						gs_picc_uid[1] = g_nfca_pcd_recv_buf[2];
 						gs_picc_uid[2] = g_nfca_pcd_recv_buf[3];
 
-						res = PcdReq(PICC_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
+						res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
 						if (res == PCD_NO_ERROR) {
 							res = PcdReq(CMD_ANTICOLL2, /*0x20*/0, 2);
 							if (res == PCD_NO_ERROR) {
@@ -901,7 +938,7 @@ void nfca_pcd_usb() {
 									gs_picc_uid[4] = g_nfca_pcd_recv_buf[2];
 									gs_picc_uid[5] = g_nfca_pcd_recv_buf[3];
 
-									res = PcdReq(PICC_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
+									res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
 									if (res == PCD_NO_ERROR) {
 										res = PcdReq(CMD_ANTICOLL3, /*0x20*/0, 2);
 										if (res == PCD_NO_ERROR) {
@@ -911,7 +948,7 @@ void nfca_pcd_usb() {
 											gs_picc_uid[8] = g_nfca_pcd_recv_buf[2];
 											gs_picc_uid[9] = g_nfca_pcd_recv_buf[3];
 
-											res = PcdReq(PICC_ANTICOLL3, g_nfca_pcd_recv_buf, 7);
+											res = PcdReq(CMD_ANTICOLL3, g_nfca_pcd_recv_buf, 7);
 											if (res == PCD_NO_ERROR) {
 												sak = g_nfca_pcd_recv_buf[0];
 											}
@@ -932,7 +969,7 @@ void nfca_pcd_usb() {
 									gs_picc_uid[5] = g_nfca_pcd_recv_buf[2];
 									gs_picc_uid[6] = g_nfca_pcd_recv_buf[3];
 
-									res = PcdReq(PICC_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
+									res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
 									if (res == PCD_NO_ERROR) {
 										sak = g_nfca_pcd_recv_buf[0];
 									}
@@ -954,7 +991,7 @@ void nfca_pcd_usb() {
 						gs_picc_uid[2] = g_nfca_pcd_recv_buf[2];
 						gs_picc_uid[3] = g_nfca_pcd_recv_buf[3];
 
-						res = PcdReq(PICC_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
+						res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
 						if (res == PCD_NO_ERROR) {
 							sak = g_nfca_pcd_recv_buf[0];
 						}
