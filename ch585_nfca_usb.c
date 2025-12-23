@@ -188,7 +188,16 @@ void blink(int n) {
 		if(i) Delay_Ms(33);
 	}
 }
-static volatile int gs_debug_blink; // to .sbss, which is initialized to 0
+
+__INTERRUPT
+void GPIOB_IRQHandler() {
+	int status = R16_PB_INT_IF;
+	R16_PB_INT_IF = status; // acknowledge
+
+	if(status & PB8) { // PB22 interrupt comes in on PB8 if RB_PIN_INTX is set
+		jump_isprom();
+	}
+}
 
 __INTERRUPT
 __HIGH_CODE
@@ -1018,13 +1027,31 @@ void nfca_pcd_usb() {
 	}
 }
 
+void GPIOSetup() {
+	funPinMode( LED, GPIO_CFGLR_OUT_2Mhz_PP );
+	funPinMode( PB22, GPIO_CFGLR_IN_PU ); // Set PB22 to input, pullup as keypress is to gnd
+
+	R16_PIN_ALTERNATE |= RB_PIN_INTX; // set PB8 interrupt to PB22
+	R16_PB_INT_MODE |= (PB8 & ~PB); // edge mode, should go to ch32fun.h
+	funDigitalWrite(PB22, FUN_LOW); // falling edge
+
+	NVIC_EnableIRQ(GPIOB_IRQn);
+	R16_PB_INT_IF = (PB8 & ~PB); // reset PB8/PB22 flag
+	R16_PB_INT_EN |= (PB8 & ~PB); // enable PB8/PB22 interrupt
+
+	SYS_SAFE_ACCESS(
+		R8_SLP_WAKE_CTRL |= (RB_WAKE_EV_MODE | RB_SLP_GPIO_WAKE);
+		R8_SLP_POWER_CTRL &= ~(RB_WAKE_DLY_MOD);
+		R8_SLP_POWER_CTRL |= 0x00; // 0x00: long delay, 0x01: short delay (short doesn't work here)
+	);
+}
+
 
 int main() {
 	SystemInit();
 
 	funGpioInitAll(); // no-op on ch5xx
-
-	funPinMode( LED, GPIO_CFGLR_OUT_2Mhz_PP );
+	GPIOSetup();
 
 	blink(5);
 	
