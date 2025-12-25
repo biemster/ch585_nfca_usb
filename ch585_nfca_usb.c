@@ -1,5 +1,5 @@
 #include "ch32fun.h"
-#include "usb_config.h"
+#include "hsusb.h"
 
 #define LED PA8
 
@@ -17,6 +17,7 @@
 
 #define RB_TMR_FREQ_13_56             0x20
 
+#define USB_DATA_BUF_SIZE                        512 // max nfca frame size is 256, add a bit of headroom (could go up to at least 16384)
 #define NFCA_DATA_BUF_SIZE                       256 // we use FSDI 8, so max frame size is 256
 #define NFCA_PCD_MAX_SEND_NUM                    NFCA_DATA_BUF_SIZE
 #define NFCA_PCD_MAX_RECV_NUM                    NFCA_DATA_BUF_SIZE
@@ -45,6 +46,7 @@
 #define ISO14443A_CHECK_BCC(B)    ((B[0] ^ B[1] ^ B[2] ^ B[3]) == B[4])
 #define NFCA_PCD_SET_OUT_DRV(lvl) (R32_NFC_DRV = ((R32_NFC_DRV & 0x9ff) | lvl))
 
+__attribute__((aligned(4))) static uint8_t gs_usb_data_buf[USB_DATA_BUF_SIZE];
 __attribute__((aligned(4))) static uint16_t gs_nfca_data_buf[NFCA_DATA_BUF_SIZE];
 __attribute__((aligned(4))) static uint8_t g_nfca_parity_buf[NFCA_MAX_PARITY_NUM];
 __attribute__((aligned(4))) static uint8_t g_nfca_pcd_send_buf[((NFCA_PCD_MAX_SEND_NUM + 3) & 0xfffc)];
@@ -195,7 +197,61 @@ void GPIOB_IRQHandler() {
 	R16_PB_INT_IF = status; // acknowledge
 
 	if(status & PB8) { // PB22 interrupt comes in on PB8 if RB_PIN_INTX is set
+		USBHSReset();
+		blink(2);
 		jump_isprom();
+	}
+}
+
+void GPIOSetup() {
+	funPinMode( LED, GPIO_CFGLR_OUT_2Mhz_PP );
+	funPinMode( PB22, GPIO_CFGLR_IN_PU ); // Set PB22 to input, pullup as keypress is to gnd
+
+	R16_PIN_ALTERNATE |= RB_PIN_INTX; // set PB8 interrupt to PB22
+	R16_PB_INT_MODE |= (PB8 & ~PB); // edge mode, should go to ch32fun.h
+	funDigitalWrite(PB22, FUN_LOW); // falling edge
+
+	NVIC_EnableIRQ(GPIOB_IRQn);
+	R16_PB_INT_IF = (PB8 & ~PB); // reset PB8/PB22 flag
+	R16_PB_INT_EN |= (PB8 & ~PB); // enable PB8/PB22 interrupt
+
+	SYS_SAFE_ACCESS(
+		R8_SLP_WAKE_CTRL |= (RB_WAKE_EV_MODE | RB_SLP_GPIO_WAKE);
+		R8_SLP_POWER_CTRL &= ~(RB_WAKE_DLY_MOD);
+		R8_SLP_POWER_CTRL |= 0x00; // 0x00: long delay, 0x01: short delay (short doesn't work here)
+	);
+}
+
+int HandleSetupCustom( struct _USBState * ctx, int setup_code) {
+	return 0;
+}
+
+int HandleInRequest( struct _USBState * ctx, int endp, uint8_t * data, int len ) {
+	return 0;
+}
+
+__HIGH_CODE
+void HandleDataOut( struct _USBState * ctx, int endp, uint8_t * data, int len ) {
+	// this is actually the data rx handler
+	if ( endp == 0 ) {
+		// this is in the hsusb.c default handler
+		ctx->USBHS_SetupReqLen = 0; // To ACK
+	}
+	else if( endp == USB_EP_RX ) {
+		if(len == 4 && ((uint32_t*)data)[0] == 0x010001a2) {
+			USBHSReset();
+			blink(2);
+			jump_isprom();
+		}
+		else if( ((uint16_t*)gs_usb_data_buf)[0] == 0 ) {
+			((uint16_t*)gs_usb_data_buf)[0]  = len;
+			mcpy_raw(&gs_usb_data_buf[2], data, data +len);
+		}
+		else {
+			// previous usb buffer not consumed yet, what should we do?
+		}
+
+		ctx->USBHS_Endp_Busy[USB_EP_RX] = 0;
 	}
 }
 
@@ -880,6 +936,24 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 	return res;
 }
 
+
+// main process loop functions
+//
+// we'd like to wait 1/3 of a second to check for a card again,
+// we'll do some USB comm if needed instead
+__HIGH_CODE
+void usb_handling_for_333ms() {
+	uint32_t systick_in_333ms = SysTick->CNTL + Ticks_from_Ms(333);
+	while(SysTick->CNTL < systick_in_333ms) {
+		if( ((uint16_t*)gs_usb_data_buf)[0] ) {
+			// Send data back to PC.
+			while( USBHSCTX.USBHS_Endp_Busy[USB_EP_TX] & 1 );
+			USBHS_SendEndpointNEW( USB_EP_TX, &gs_usb_data_buf[2], ((uint16_t*)gs_usb_data_buf)[0], 0 );
+			((uint16_t*)gs_usb_data_buf)[0] = 0;
+		}
+	}
+}
+
 __HIGH_CODE
 void card_interaction(int atqa, int sak) {
 	int iso14443_3 = (sak == 0x20);
@@ -912,9 +986,11 @@ void nfca_pcd_usb() {
 	}
 
 	while(1) {
+		// blink(1);
 		nfca_pcd_start();
 
 		if(nfca_pcd_lpcd_check()) {
+			// found a card
 			// blink(2); // this will throw off timing
 
 			R8_NFC_CMD &= ~RB_NFC_ANTENNA_ON;
@@ -1023,27 +1099,11 @@ void nfca_pcd_usb() {
 
 		uuid_len = 0;
 		nfca_pcd_stop();
-		Delay_Ms(333);
+
+		// we'd like to wait 1/3 of a second to check for a card again,
+		// we'll do some USB comm if needed instead in that time
+		usb_handling_for_333ms();
 	}
-}
-
-void GPIOSetup() {
-	funPinMode( LED, GPIO_CFGLR_OUT_2Mhz_PP );
-	funPinMode( PB22, GPIO_CFGLR_IN_PU ); // Set PB22 to input, pullup as keypress is to gnd
-
-	R16_PIN_ALTERNATE |= RB_PIN_INTX; // set PB8 interrupt to PB22
-	R16_PB_INT_MODE |= (PB8 & ~PB); // edge mode, should go to ch32fun.h
-	funDigitalWrite(PB22, FUN_LOW); // falling edge
-
-	NVIC_EnableIRQ(GPIOB_IRQn);
-	R16_PB_INT_IF = (PB8 & ~PB); // reset PB8/PB22 flag
-	R16_PB_INT_EN |= (PB8 & ~PB); // enable PB8/PB22 interrupt
-
-	SYS_SAFE_ACCESS(
-		R8_SLP_WAKE_CTRL |= (RB_WAKE_EV_MODE | RB_SLP_GPIO_WAKE);
-		R8_SLP_POWER_CTRL &= ~(RB_WAKE_DLY_MOD);
-		R8_SLP_POWER_CTRL |= 0x00; // 0x00: long delay, 0x01: short delay (short doesn't work here)
-	);
 }
 
 
@@ -1053,9 +1113,14 @@ int main() {
 	funGpioInitAll(); // no-op on ch5xx
 	GPIOSetup();
 
+	USBHSSetup();
+
 	blink(5);
 	
 	nfca_init();
 	nfca_pcd_lpcd_calibration();
 	nfca_pcd_usb(); // handles nfca_pcd_start() and _stop()
+
+	// not reached
+	while(1);
 }

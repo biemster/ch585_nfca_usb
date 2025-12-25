@@ -4,31 +4,27 @@
 #include "funconfig.h"
 #include "ch32fun.h"
 
-#define FUSB_CONFIG_EPS       6 // Include EP0 in this count
-#define FUSB_EP1_MODE         1 // TX (IN)
-#define FUSB_EP2_MODE         1 // TX (IN)
-#define FUSB_EP3_MODE         1 // TX (IN)
-#define FUSB_EP4_MODE         1 // TX (IN)
-#define FUSB_EP5_MODE        -1 // RX (IN)
+#define FUSB_CONFIG_EPS       3 // Include EP0 in this count
+#define FUSB_EP1_MODE         1 // TX (OUT)
+#define FUSB_EP2_MODE         -1 // RX (IN)
+#define USB_EP_TX             1
+#define USB_EP_RX             2
 #define FUSB_SUPPORTS_SLEEP   0
-#define FUSB_HID_INTERFACES   2
-#define FUSB_HID_USER_REPORTS 1
 #define FUSB_IO_PROFILE       0
 #define FUSB_USE_HPE          FUNCONF_ENABLE_HPE
-#define FUSB_EP_SIZE          64
-#define FUSB_EP5_SIZE         1024
+#define FUSB_EP_SIZE          256
 #define FUSB_SPEED            USB_SPEED_HIGH
-#define FUSB_USER_HANDLERS    0 // To enable HandleDataOut
-// #define FUSB_SOF_HSITRIM      1 // If using HSI on CH32V30x as clock source you probably want to enable this
+#define FUSB_USER_HANDLERS    1 // To enable HandleDataOut
+#define FUSB_OUT_FLOW_CONTROL 0 // 0: auto ack
 
 #include "usb_defines.h"
 
-#define FUSB_USB_VID 0x1209
-#define FUSB_USB_PID 0xd035
-#define FUSB_USB_REV 0x0007
+#define FUSB_USB_VID          0x1209
+#define FUSB_USB_PID          0xd035
+#define FUSB_USB_REV          0x0007
 #define FUSB_STR_MANUFACTURER u"ch32fun"
-#define FUSB_STR_PRODUCT      u"USBHS Test"
-#define FUSB_STR_SERIAL       u"007"
+#define FUSB_STR_PRODUCT      u"NFCA"
+#define FUSB_STR_SERIAL       u"585"
 
 //Taken from http://www.usbmadesimple.co.uk/ums_ms_desc_dev.htm
 static const uint8_t device_descriptor[] = {
@@ -48,194 +44,23 @@ static const uint8_t device_descriptor[] = {
 	1, //Max number of configurations
 };
 
-/* Keyboard Report Descriptor */
-static const uint8_t KeyRepDesc[ ] =
-{
-    0x05, 0x01,                                             // Usage Page (Generic Desktop)
-    0x09, 0x06,                                             // Usage (Keyboard)
-    0xA1, 0x01,                                             // Collection (Application)
-    0x05, 0x07,                                             // Usage Page (Key Codes)
-    0x19, 0xE0,                                             // Usage Minimum (224)
-    0x29, 0xE7,                                             // Usage Maximum (231)
-    0x15, 0x00,                                             // Logical Minimum (0)
-    0x25, 0x01,                                             // Logical Maximum (1)
-    0x75, 0x01,                                             // Report Size (1)
-    0x95, 0x08,                                             // Report Count (8)
-    0x81, 0x02,                                             // Input (Data,Variable,Absolute)
-    0x95, 0x01,                                             // Report Count (1)
-    0x75, 0x08,                                             // Report Size (8)
-    0x81, 0x01,                                             // Input (Constant)
-    0x95, 0x03,                                             // Report Count (3)
-    0x75, 0x01,                                             // Report Size (1)
-    0x05, 0x08,                                             // Usage Page (LEDs)
-    0x19, 0x01,                                             // Usage Minimum (1)
-    0x29, 0x03,                                             // Usage Maximum (3)
-    0x91, 0x02,                                             // Output (Data,Variable,Absolute)
-    0x95, 0x05,                                             // Report Count (5)
-    0x75, 0x01,                                             // Report Size (1)
-    0x91, 0x01,                                             // Output (Constant,Array,Absolute)
-    0x95, 0x06,                                             // Report Count (6)
-    0x75, 0x08,                                             // Report Size (8)
-    0x26, 0xFF, 0x00,                                       // Logical Maximum (255)
-    0x05, 0x07,                                             // Usage Page (Key Codes)
-    0x19, 0x00,                                             // Usage Minimum (0)
-    0x29, 0x91,                                             // Usage Maximum (145)
-    0x81, 0x00,                                             // Input(Data,Array,Absolute)
-    0xC0                                                    // End Collection
-};
-
-/* Mouse Report Descriptor */
-static const uint8_t MouseRepDesc[ ] =
-{
-
-    0x05, 0x01,                                             // Usage Page (Generic Desktop)
-    0x09, 0x02,                                             // Usage (Mouse)
-    0xA1, 0x01,                                             // Collection (Application)
-    0x09, 0x01,                                             // Usage (Pointer)
-    0xA1, 0x00,                                             // Collection (Physical)
-    0x05, 0x09,                                             // Usage Page (Button)
-    0x19, 0x01,                                             // Usage Minimum (Button 1)
-    0x29, 0x03,                                             // Usage Maximum (Button 3)
-    0x15, 0x00,                                             // Logical Minimum (0)
-    0x25, 0x01,                                             // Logical Maximum (1)
-    0x75, 0x01,                                             // Report Size (1)
-    0x95, 0x03,                                             // Report Count (3)
-    0x81, 0x02,                                             // Input (Data,Variable,Absolute)
-    0x75, 0x05,                                             // Report Size (5)
-    0x95, 0x01,                                             // Report Count (1)
-    0x81, 0x01,                                             // Input (Constant,Array,Absolute)
-    0x05, 0x01,                                             // Usage Page (Generic Desktop)
-    0x09, 0x30,                                             // Usage (X)
-    0x09, 0x31,                                             // Usage (Y)
-    0x09, 0x38,                                             // Usage (Wheel)
-    0x15, 0x81,                                             // Logical Minimum (-127)
-    0x25, 0x7F,                                             // Logical Maximum (127)
-    0x75, 0x08,                                             // Report Size (8)
-    0x95, 0x03,                                             // Report Count (3)
-    0x81, 0x06,                                             // Input (Data,Variable,Relative)
-    0xC0,                                                   // End Collection
-    0xC0                                                    // End Collection
-};
-
-static const uint8_t HIDAPIRepDesc[ ] =
-{
-	HID_USAGE_PAGE ( 0xff ), // Vendor-defined page.
-	HID_USAGE      ( 0x00 ),
-	HID_REPORT_SIZE ( 8 ),
-	HID_COLLECTION ( HID_COLLECTION_LOGICAL ),
-		HID_REPORT_COUNT   ( 254 ),
-		HID_REPORT_ID      ( 0xaa )
-		HID_USAGE          ( 0x01 ),
-		HID_FEATURE        ( HID_DATA | HID_VARIABLE | HID_ABSOLUTE ) ,
-		HID_REPORT_COUNT   ( 63 ), // For use with `hidapitester --vidpid 1209/D003 --open --read-feature 171`
-		HID_REPORT_ID      ( 0xab )
-		HID_USAGE          ( 0x01 ),	
-		HID_FEATURE        ( HID_DATA | HID_VARIABLE | HID_ABSOLUTE ) ,
-	HID_COLLECTION_END,
-};
-
 /* Configuration Descriptor Set */
 static const uint8_t config_descriptor[ ] =
 {
     /* Configuration Descriptor */
     0x09,                                                   // bLength
     0x02,                                                   // bDescriptorType
-    0x6b, 0x00,                                             // wTotalLength
-    0x05,                                                   // bNumInterfaces (5)
+    0x20, 0x00,                                             // wTotalLength
+    0x01,                                                   // bNumInterfaces (1)
     0x01,                                                   // bConfigurationValue
     0x00,                                                   // iConfiguration
     0xA0,                                                   // bmAttributes: Bus Powered; Remote Wakeup
     0x32,                                                   // MaxPower: 100mA
 
-    /* Interface Descriptor (Keyboard) */
-    0x09,                                                   // bLength
-    0x04,                                                   // bDescriptorType
-    0x00,                                                   // bInterfaceNumber
-    0x00,                                                   // bAlternateSetting
-    0x01,                                                   // bNumEndpoints
-    0x03,                                                   // bInterfaceClass
-    0x01,                                                   // bInterfaceSubClass
-    0x01,                                                   // bInterfaceProtocol: Keyboard
-    0x00,                                                   // iInterface
-
-    /* HID Descriptor (Keyboard) */
-    0x09,                                                   // bLength
-    0x21,                                                   // bDescriptorType
-    0x11, 0x01,                                             // bcdHID
-    0x00,                                                   // bCountryCode
-    0x01,                                                   // bNumDescriptors
-    0x22,                                                   // bDescriptorType
-    sizeof(KeyRepDesc), 0x00,                               // wDescriptorLength
-
-    /* Endpoint Descriptor (Keyboard) */
-    0x07,                                                   // bLength
-    0x05,                                                   // bDescriptorType
-    0x81,                                                   // bEndpointAddress: IN Endpoint 1
-    0x03,                                                   // bmAttributes
-    0x08, 0x00,                                             // wMaxPacketSize
-    0x01,                                                   // bInterval: 1mS
-
-    /* Interface Descriptor (Mouse) */
-    0x09,                                                   // bLength
-    0x04,                                                   // bDescriptorType
-    0x01,                                                   // bInterfaceNumber
-    0x00,                                                   // bAlternateSetting
-    0x01,                                                   // bNumEndpoints
-    0x03,                                                   // bInterfaceClass
-    0x01,                                                   // bInterfaceSubClass
-    0x02,                                                   // bInterfaceProtocol: Mouse
-    0x00,                                                   // iInterface
-
-    /* HID Descriptor (Mouse) */
-    0x09,                                                   // bLength
-    0x21,                                                   // bDescriptorType
-    0x10, 0x01,                                             // bcdHID
-    0x00,                                                   // bCountryCode
-    0x01,                                                   // bNumDescriptors
-    0x22,                                                   // bDescriptorType
-    sizeof(MouseRepDesc), 0x00,                             // wDescriptorLength
-
-    /* Endpoint Descriptor (Mouse) */
-    0x07,                                                   // bLength
-    0x05,                                                   // bDescriptorType
-    0x82,                                                   // bEndpointAddress: IN Endpoint 2
-    0x03,                                                   // bmAttributes
-    0x08, 0x00,                                             // wMaxPacketSize
-    0x01,                                                   // bInterval: 1mS
-
-
-    /* Interface Descriptor (HIDAPI) */
-    0x09,                                                   // bLength
-    0x04,                                                   // bDescriptorType
-    0x02,                                                   // bInterfaceNumber
-    0x00,                                                   // bAlternateSetting
-    0x01,                                                   // bNumEndpoints
-    0x03,                                                   // bInterfaceClass
-    0x00,                                                   // bInterfaceSubClass
-    0xff,                                                   // bInterfaceProtocol: OTher
-    0x02,                                                   // iInterface
-
-    /* HID Descriptor (HIDAPI) */
-    0x09,                                                   // bLength
-    0x21,                                                   // bDescriptorType
-    0x10, 0x01,                                             // bcdHID
-    0x00,                                                   // bCountryCode
-    0x01,                                                   // bNumDescriptors
-    0x22,                                                   // bDescriptorType
-    sizeof(HIDAPIRepDesc), 0x00,                             // wDescriptorLength
-
-    /* Endpoint Descriptor (HIDAPI) */
-    0x07,                                                   // bLength
-    0x05,                                                   // bDescriptorType
-    0x83,                                                   // bEndpointAddress: IN Endpoint 3 (BULK)
-    0x03,                                                   // bmAttributes
-    0x00, 0x02,                                             // wMaxPacketSize
-    0x01,                                                   // bInterval: 1mS
-
     /* Interface Descriptor (Bulk) */
     0x09,                                                   // bLength
     0x04,                                                   // bDescriptorType
-    0x03,                                                   // bInterfaceNumber
+    0x00,                                                   // bInterfaceNumber
     0x00,                                                   // bAlternateSetting
     0x02,                                                   // bNumEndpoints
     0xff,                                                   // bInterfaceClass
@@ -246,18 +71,18 @@ static const uint8_t config_descriptor[ ] =
     /* Endpoint Descriptor (Bulk) */
     0x07,                                                   // bLength
     0x05,                                                   // bDescriptorType
-    0x84,                                                   // bEndpointAddress: IN Endpoint 4 (BULK)
+    0x81,                                                   // bEndpointAddress: IN Endpoint 1 (BULK)
     0x02,                                                   // bmAttributes
     0x00, 0x02,                                             // wMaxPacketSize
-    0x01,                                                   // bInterval: 1mS
+    0x01,                                                   // bInterval: 125uS
 
     /* Endpoint Descriptor (Bulk) */
     0x07,                                                   // bLength
     0x05,                                                   // bDescriptorType
-    0x05,                                                   // bEndpointAddress: OUT Endpoint 5 (BULK)
+    0x02,                                                   // bEndpointAddress: OUT Endpoint 2 (BULK)
     0x02,                                                   // bmAttributes
     0x00, 0x02,                                             // wMaxPacketSize
-    0x01,                                                   // bInterval: 1mS
+    0x01,                                                   // bInterval: 125uS
 };
 
 struct usb_string_descriptor_struct {
@@ -295,13 +120,6 @@ const static struct descriptor_list_struct {
 } descriptor_list[] = {
 	{0x00000100, device_descriptor, sizeof(device_descriptor)},
 	{0x00000200, config_descriptor, sizeof(config_descriptor)},
-	// interface number // 2200 for hid descriptors.
-	{0x00002200, KeyRepDesc, sizeof(KeyRepDesc)},
-	{0x00012200, MouseRepDesc, sizeof(MouseRepDesc)},
-	{0x00022200, HIDAPIRepDesc, sizeof(HIDAPIRepDesc)},
-
-	{0x00002100, config_descriptor + 18, 9 }, // Not sure why, this seems to be useful for Windows + Android.
-
 	{0x00000300, (const uint8_t *)&string0, 4},
 	{0x04090301, (const uint8_t *)&string1, sizeof(FUSB_STR_MANUFACTURER)},
 	{0x04090302, (const uint8_t *)&string2, sizeof(FUSB_STR_PRODUCT)},
