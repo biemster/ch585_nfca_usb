@@ -46,7 +46,7 @@
 #define ISO14443A_CHECK_BCC(B)    ((B[0] ^ B[1] ^ B[2] ^ B[3]) == B[4])
 #define NFCA_PCD_SET_OUT_DRV(lvl) (R32_NFC_DRV = ((R32_NFC_DRV & 0x9ff) | lvl))
 
-__attribute__((aligned(4))) static uint8_t gs_usb_data_buf[USB_DATA_BUF_SIZE];
+__attribute__((aligned(4))) static volatile uint8_t gs_usb_data_buf[USB_DATA_BUF_SIZE];
 __attribute__((aligned(4))) static uint16_t gs_nfca_data_buf[NFCA_DATA_BUF_SIZE];
 __attribute__((aligned(4))) static uint8_t g_nfca_parity_buf[NFCA_MAX_PARITY_NUM];
 __attribute__((aligned(4))) static uint8_t g_nfca_pcd_send_buf[((NFCA_PCD_MAX_SEND_NUM + 3) & 0xfffc)];
@@ -57,7 +57,7 @@ __attribute__((aligned(4))) static uint8_t gs_picc_uid[10];
 
 static uint16_t gs_lpcd_adc_base_value;
 static uint16_t g_nfca_pcd_recv_buf_len;
-static uint32_t g_nfca_pcd_recv_bits;
+static volatile uint32_t g_nfca_pcd_recv_bits;
 static uint16_t g_nfca_pcd_recv_word_idx;
 static uint16_t g_nfca_pcd_send_fifo_bytes;
 static uint16_t g_nfca_pcd_send_total_bytes;
@@ -244,7 +244,7 @@ void HandleDataOut( struct _USBState * ctx, int endp, uint8_t * data, int len ) 
 			jump_isprom();
 		}
 		else if( ((uint16_t*)gs_usb_data_buf)[0] == 0 ) {
-			((uint16_t*)gs_usb_data_buf)[0]  = len;
+			((uint16_t*)gs_usb_data_buf)[0] = len;
 			mcpy_raw(&gs_usb_data_buf[2], data, data +len);
 		}
 		else {
@@ -945,12 +945,12 @@ __HIGH_CODE
 void usb_handling_for_333ms() {
 	uint32_t systick_in_333ms = SysTick->CNTL + Ticks_from_Ms(333);
 	while(SysTick->CNTL < systick_in_333ms) {
-		if( ((uint16_t*)gs_usb_data_buf)[0] ) {
-			// Send data back to PC.
-			while( USBHSCTX.USBHS_Endp_Busy[USB_EP_TX] & 1 );
-			USBHS_SendEndpointNEW( USB_EP_TX, &gs_usb_data_buf[2], ((uint16_t*)gs_usb_data_buf)[0], 0 );
-			((uint16_t*)gs_usb_data_buf)[0] = 0;
-		}
+		// implement configuration over USB here
+	}
+
+	const char *version = "nfca585 v1";
+	if( !(USBHSCTX.USBHS_Endp_Busy[USB_EP_TX] & 1) ) {
+		USBHS_SendEndpointNEW( USB_EP_TX, (uint8_t*)version, strlen(version), 1 );
 	}
 }
 
@@ -958,9 +958,34 @@ __HIGH_CODE
 void card_interaction(int atqa, int sak) {
 	int iso14443_3 = (sak == 0x20);
 	int iso14443_3_devtest_jcop = (sak == 0x00 && gs_picc_uid[0] == 0x00);
+	uint32_t timeout = 0;
 
 	if(iso14443_3 || iso14443_3_devtest_jcop) {
+		if(PcdReq(CMD_RATS, 0, 0) == PCD_NO_ERROR) {
+			USBHS_SendEndpointNEW(USB_EP_TX, g_nfca_pcd_recv_buf, g_nfca_pcd_recv_bits /9, 1);
+			timeout = SysTick->CNTL + Ticks_from_Ms(PCD_APDU_OVER_TIME);
 
+			while(SysTick->CNTL < timeout) {
+				if( ((uint16_t*)gs_usb_data_buf)[0] ) {
+					// we got a new APDU to send
+					if( PcdReq(CMD_IBLOCK, &gs_usb_data_buf[2], ((uint16_t*)gs_usb_data_buf)[0]) == PCD_NO_ERROR ) {
+						for(int i = 0; i < NFCA_PCD_CHAINING_BUFFERS; i++) {
+							if(g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)]) {
+								USBHS_SendEndpointNEW(USB_EP_TX, &g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)], sizeof(g_nfca_pcd_recv_buf), 1);
+								g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)] = 0;
+							}
+							else {
+								break;
+							}
+						}
+						USBHS_SendEndpointNEW(USB_EP_TX, g_nfca_pcd_recv_buf, g_nfca_pcd_recv_bits /9, 1);
+
+						timeout = SysTick->CNTL + Ticks_from_Ms(PCD_APDU_OVER_TIME);
+					}
+					((uint16_t*)gs_usb_data_buf)[0] = 0;
+				}
+			}
+		}
 	}
 }
 

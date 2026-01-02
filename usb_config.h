@@ -71,16 +71,16 @@ static const uint8_t config_descriptor[ ] =
     /* Endpoint Descriptor (Bulk) */
     0x07,                                                   // bLength
     0x05,                                                   // bDescriptorType
-    0x81,                                                   // bEndpointAddress: IN Endpoint 1 (BULK)
-    0x02,                                                   // bmAttributes
+    0x81,                                                   // bEndpointAddress: IN Endpoint 1
+    0x02,                                                   // bmAttributes (0x02: Bulk, 0x03: Interrupt)
     0x00, 0x02,                                             // wMaxPacketSize
     0x01,                                                   // bInterval: 125uS
 
     /* Endpoint Descriptor (Bulk) */
     0x07,                                                   // bLength
     0x05,                                                   // bDescriptorType
-    0x02,                                                   // bEndpointAddress: OUT Endpoint 2 (BULK)
-    0x02,                                                   // bmAttributes
+    0x02,                                                   // bEndpointAddress: OUT Endpoint 2
+    0x02,                                                   // bmAttributes (0x02: Bulk, 0x03: Interrupt)
     0x00, 0x02,                                             // wMaxPacketSize
     0x01,                                                   // bInterval: 125uS
 };
