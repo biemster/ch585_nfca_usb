@@ -12,8 +12,8 @@
 #define R16_NFC_TMR                   (*(vu16*)0x4000E010)
 #define R32_NFC_DRV                   (*(vu32*)0x4000E014)
 
-#define PLUSMIN_7(t,r)                     ((t >> 3) == (r >> 3))
-#define PLUSMIN_15(t,r)                    ((t >> 4) == (r >> 4))
+#define PLUSMIN_7(t,r)                ((t >> 3) == (r >> 3))
+#define PLUSMIN_15(t,r)               ((t >> 4) == (r >> 4))
 
 #define RB_TMR_FREQ_13_56             0x20
 
@@ -938,17 +938,27 @@ int PcdReq(int cmd, uint8_t *data, int len) {
 
 
 // main process loop functions
-//
-// we'd like to wait 1/3 of a second to check for a card again,
-// we'll do some USB comm if needed instead
-__HIGH_CODE
-void usb_handling_for_333ms() {
-	uint32_t systick_in_333ms = SysTick->CNTL + Ticks_from_Ms(333);
-	while(SysTick->CNTL < systick_in_333ms) {
-		// implement configuration over USB here
-	}
 
+__HIGH_CODE
+void process_usb_packet(void) {
+	// Check if we have received a packet in the global buffer
+	if( ((uint16_t*)gs_usb_data_buf)[0]  ) {
+		uint16_t len = ((uint16_t*)gs_usb_data_buf)[0];
+		volatile uint8_t* data = &gs_usb_data_buf[2];
+
+		// Handle specific commands here if needed (e.g. configuration)
+		//
+
+		// If we receive data but we aren't in card_interaction,
+		// it might be a mistake or a re-sync. Clear the buffer.
+		((uint16_t*)gs_usb_data_buf)[0] = 0;
+	}
+}
+
+__HIGH_CODE
+void send_heartbeat_if_free(void) {
 	const char *version = "nfca585 v1";
+	// Only send if endpoint is free to avoid blocking
 	if( !(USBHSCTX.USBHS_Endp_Busy[USB_EP_TX] & 1) ) {
 		USBHS_SendEndpointNEW( USB_EP_TX, (uint8_t*)version, strlen(version), 1 );
 	}
@@ -962,13 +972,19 @@ void card_interaction(int atqa, int sak) {
 
 	if(iso14443_3 || iso14443_3_devtest_jcop) {
 		if(PcdReq(CMD_RATS, 0, 0) == PCD_NO_ERROR) {
+			// Send RATS response to PC
 			USBHS_SendEndpointNEW(USB_EP_TX, g_nfca_pcd_recv_buf, g_nfca_pcd_recv_bits /9, 1);
+
+			// Set a timeout for the PC to reply
 			timeout = SysTick->CNTL + Ticks_from_Ms(PCD_APDU_OVER_TIME);
 
+			// While waiting for PC response, we block here because timing is strict
+			// for the NFC field. Losing the field usually kills the card state.
 			while(SysTick->CNTL < timeout) {
-				if( ((uint16_t*)gs_usb_data_buf)[0] ) {
-					// we got a new APDU to send
+				if( *(volatile uint16_t*)gs_usb_data_buf ) {
+					// we got a new APDU to send from PC
 					if( PcdReq(CMD_IBLOCK, &gs_usb_data_buf[2], ((uint16_t*)gs_usb_data_buf)[0]) == PCD_NO_ERROR ) {
+						// Send chained responses
 						for(int i = 0; i < NFCA_PCD_CHAINING_BUFFERS; i++) {
 							if(g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)]) {
 								USBHS_SendEndpointNEW(USB_EP_TX, &g_nfca_pcd_recv_buf_chain[i * sizeof(g_nfca_pcd_recv_buf)], sizeof(g_nfca_pcd_recv_buf), 1);
@@ -978,10 +994,14 @@ void card_interaction(int atqa, int sak) {
 								break;
 							}
 						}
+						// Send final response
 						USBHS_SendEndpointNEW(USB_EP_TX, g_nfca_pcd_recv_buf, g_nfca_pcd_recv_bits /9, 1);
 
+						// Reset timeout for next command
 						timeout = SysTick->CNTL + Ticks_from_Ms(PCD_APDU_OVER_TIME);
 					}
+
+					// Ack processing of buffer
 					((uint16_t*)gs_usb_data_buf)[0] = 0;
 				}
 			}
@@ -990,162 +1010,170 @@ void card_interaction(int atqa, int sak) {
 }
 
 __HIGH_CODE
-void nfca_pcd_usb() {
+void main_task_loop() {
 	int res = PCD_COMMUNICATE_ERROR;
-	int atqa;
-	int sak;
+	int atqa, sak;
 	int uuid_len = 0;
+	uint32_t next_scan_time = 0;
+	uint32_t next_heartbeat_time = 0;
 
+	// Check VDD once at start or periodically if needed
 	int vdd_value = ADC_VoltConverSignalPGA_MINUS_12dB( sys_get_vdd() );
-	if(vdd_value > 3400) {
-		NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL0);
-	}
-	else if(vdd_value > 3000) {
-		NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL1);
-	}
-	else if(vdd_value > 2600) {
-		NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL2);
-	}
-	else {
-		NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL3);
-	}
+	if(vdd_value > 3400)      NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL0);
+	else if(vdd_value > 3000) NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL1);
+	else if(vdd_value > 2600) NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL2);
+	else                      NFCA_PCD_SET_OUT_DRV(NFCA_PCD_DRV_CTRL_LEVEL3);
 
 	while(1) {
-		// blink(1);
-		nfca_pcd_start();
+		// 1. Always process USB input (e.g. Reboot commands) immediately
+		process_usb_packet();
 
-		if(nfca_pcd_lpcd_check()) {
-			// found a card
-			// blink(2); // this will throw off timing
+		// 2. Handle Heartbeat (Non-blocking)
+		if (SysTick->CNTL > next_heartbeat_time) {
+			send_heartbeat_if_free();
+			next_heartbeat_time = SysTick->CNTL + Ticks_from_Ms(333);
+		}
 
-			R8_NFC_CMD &= ~RB_NFC_ANTENNA_ON;
-			Delay_Ms(5);
-			R8_NFC_CMD |= RB_NFC_ANTENNA_ON;
-			Delay_Ms(5);
+		// 3. Handle NFC Scan (Periodically)
+		if (SysTick->CNTL > next_scan_time) {
 
-			if(PcdReq(CMD_REQA, 0, 0) == PCD_NO_ERROR) {
-				atqa = ((uint16_t *)(g_nfca_pcd_recv_buf))[0];
-				PcdReq(CMD_HALT, 0, 0);
+			nfca_pcd_start();
 
-				if(PcdReq(CMD_WUPA, 0, 0) == PCD_NO_ERROR) {
+			// LPCD Check (Fast)
+			if(nfca_pcd_lpcd_check()) {
+
+				// Found something!
+				// Reset antenna field to wake card
+				R8_NFC_CMD &= ~RB_NFC_ANTENNA_ON;
+				Delay_Ms(5);
+				R8_NFC_CMD |= RB_NFC_ANTENNA_ON;
+				Delay_Ms(5);
+
+				// --- ANTICOLLISION SEQUENCE ---
+				if(PcdReq(CMD_REQA, 0, 0) == PCD_NO_ERROR) {
 					atqa = ((uint16_t *)(g_nfca_pcd_recv_buf))[0];
-					Delay_Us(350);
+					PcdReq(CMD_HALT, 0, 0);
+
+					if(PcdReq(CMD_WUPA, 0, 0) == PCD_NO_ERROR) {
+						atqa = ((uint16_t *)(g_nfca_pcd_recv_buf))[0];
+						Delay_Us(350);
 					res = PcdReq(CMD_ANTICOLL1, /*0x20*/0, 2);
-				}
+					}
 
-				if (res == PCD_NO_ERROR) {
-					if(g_nfca_pcd_recv_buf[0] == 0x88) {
-						gs_picc_uid[0] = g_nfca_pcd_recv_buf[1];
-						gs_picc_uid[1] = g_nfca_pcd_recv_buf[2];
-						gs_picc_uid[2] = g_nfca_pcd_recv_buf[3];
+					if (res == PCD_NO_ERROR) {
+						if(g_nfca_pcd_recv_buf[0] == 0x88) {
+							gs_picc_uid[0] = g_nfca_pcd_recv_buf[1];
+							gs_picc_uid[1] = g_nfca_pcd_recv_buf[2];
+							gs_picc_uid[2] = g_nfca_pcd_recv_buf[3];
 
-						res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
-						if (res == PCD_NO_ERROR) {
-							res = PcdReq(CMD_ANTICOLL2, /*0x20*/0, 2);
+							res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
 							if (res == PCD_NO_ERROR) {
-								if(g_nfca_pcd_recv_buf[0] == 0x88) {
-									gs_picc_uid[3] = g_nfca_pcd_recv_buf[1];
-									gs_picc_uid[4] = g_nfca_pcd_recv_buf[2];
-									gs_picc_uid[5] = g_nfca_pcd_recv_buf[3];
+								res = PcdReq(CMD_ANTICOLL2, /*0x20*/0, 2);
+								if (res == PCD_NO_ERROR) {
+									if(g_nfca_pcd_recv_buf[0] == 0x88) {
+										gs_picc_uid[3] = g_nfca_pcd_recv_buf[1];
+										gs_picc_uid[4] = g_nfca_pcd_recv_buf[2];
+										gs_picc_uid[5] = g_nfca_pcd_recv_buf[3];
 
-									res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
-									if (res == PCD_NO_ERROR) {
-										res = PcdReq(CMD_ANTICOLL3, /*0x20*/0, 2);
+										res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
 										if (res == PCD_NO_ERROR) {
-											uuid_len = 10;
-											gs_picc_uid[6] = g_nfca_pcd_recv_buf[0];
-											gs_picc_uid[7] = g_nfca_pcd_recv_buf[1];
-											gs_picc_uid[8] = g_nfca_pcd_recv_buf[2];
-											gs_picc_uid[9] = g_nfca_pcd_recv_buf[3];
-
-											res = PcdReq(CMD_ANTICOLL3, g_nfca_pcd_recv_buf, 7);
+											res = PcdReq(CMD_ANTICOLL3, /*0x20*/0, 2);
 											if (res == PCD_NO_ERROR) {
-												sak = g_nfca_pcd_recv_buf[0];
+												uuid_len = 10;
+												gs_picc_uid[6] = g_nfca_pcd_recv_buf[0];
+												gs_picc_uid[7] = g_nfca_pcd_recv_buf[1];
+												gs_picc_uid[8] = g_nfca_pcd_recv_buf[2];
+												gs_picc_uid[9] = g_nfca_pcd_recv_buf[3];
+
+												res = PcdReq(CMD_ANTICOLL3, g_nfca_pcd_recv_buf, 7);
+												if (res == PCD_NO_ERROR) {
+													sak = g_nfca_pcd_recv_buf[0];
+												}
+											}
+											else {
+												// anticoll3 error
 											}
 										}
 										else {
-											// anticoll3 error
+											// uid1 error
 										}
 									}
 									else {
-										// uid1 error
+										// 7 byte uid
+										uuid_len = 7;
+										gs_picc_uid[3] = g_nfca_pcd_recv_buf[0];
+										gs_picc_uid[4] = g_nfca_pcd_recv_buf[1];
+										gs_picc_uid[5] = g_nfca_pcd_recv_buf[2];
+										gs_picc_uid[6] = g_nfca_pcd_recv_buf[3];
+
+										res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
+										if (res == PCD_NO_ERROR) {
+											sak = g_nfca_pcd_recv_buf[0];
+										}
 									}
 								}
 								else {
-									// 7 byte uid
-									uuid_len = 7;
-									gs_picc_uid[3] = g_nfca_pcd_recv_buf[0];
-									gs_picc_uid[4] = g_nfca_pcd_recv_buf[1];
-									gs_picc_uid[5] = g_nfca_pcd_recv_buf[2];
-									gs_picc_uid[6] = g_nfca_pcd_recv_buf[3];
-
-									res = PcdReq(CMD_ANTICOLL2, g_nfca_pcd_recv_buf, 7);
-									if (res == PCD_NO_ERROR) {
-										sak = g_nfca_pcd_recv_buf[0];
-									}
+									// anticoll2 error
 								}
 							}
 							else {
-								// anticoll2 error
+								// uid0 error
 							}
 						}
 						else {
-							// uid0 error
+							// 4 byte uid
+							uuid_len = 4;
+							gs_picc_uid[0] = g_nfca_pcd_recv_buf[0];
+							gs_picc_uid[1] = g_nfca_pcd_recv_buf[1];
+							gs_picc_uid[2] = g_nfca_pcd_recv_buf[2];
+							gs_picc_uid[3] = g_nfca_pcd_recv_buf[3];
+
+							res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
+							if (res == PCD_NO_ERROR) {
+								sak = g_nfca_pcd_recv_buf[0];
+							}
 						}
 					}
 					else {
-						// 4 byte uid
-						uuid_len = 4;
-						gs_picc_uid[0] = g_nfca_pcd_recv_buf[0];
-						gs_picc_uid[1] = g_nfca_pcd_recv_buf[1];
-						gs_picc_uid[2] = g_nfca_pcd_recv_buf[2];
-						gs_picc_uid[3] = g_nfca_pcd_recv_buf[3];
+						// anticoll1 error
+					}
 
-						res = PcdReq(CMD_ANTICOLL1, g_nfca_pcd_recv_buf, 7);
-						if (res == PCD_NO_ERROR) {
-							sak = g_nfca_pcd_recv_buf[0];
-						}
+					if(uuid_len) {
+						// Card is fully selected, enter interaction mode
+						// This function IS allowed to block because we are in a session
+						card_interaction(atqa, sak);
+
+						// Clean up
+						PcdReq(CMD_HALT, 0, 0);
+						atqa = 0;
+						sak = 0;
+						uuid_len = 0;
 					}
 				}
-				else {
-					// anticoll1 error
-				}
-
-				if(uuid_len) {
-					// we did the anticollision part, start interacting with the card
-					card_interaction(atqa, sak);
-
-					atqa = 0;
-					sak = 0;
-					PcdReq(CMD_HALT, 0, 0);
-				}
 			}
+
+			// Turn off NFC to save power/reset state
+			nfca_pcd_stop();
+
+			// Schedule next scan for 333ms from NOW
+			next_scan_time = SysTick->CNTL + Ticks_from_Ms(333);
 		}
-
-		uuid_len = 0;
-		nfca_pcd_stop();
-
-		// we'd like to wait 1/3 of a second to check for a card again,
-		// we'll do some USB comm if needed instead in that time
-		usb_handling_for_333ms();
 	}
 }
-
 
 int main() {
 	SystemInit();
 
 	funGpioInitAll(); // no-op on ch5xx
 	GPIOSetup();
-
 	USBHSSetup();
 
-	blink(5);
-	
+	blink(5); // Indicates boot
+
 	nfca_init();
 	nfca_pcd_lpcd_calibration();
-	nfca_pcd_usb(); // handles nfca_pcd_start() and _stop()
 
-	// not reached
+	main_task_loop(); // Never returns
+
 	while(1);
 }
